@@ -34,7 +34,7 @@ def _h(data):
 
 
 def _n_bytes(n):
-    return n // 8
+    return (n + 7) // 8
 
 
 def _msg_len(k):
@@ -72,7 +72,7 @@ def canonical_tail(data, n):
     if len(raw) != _n_bytes(n):
         raise ValueError(ERROR)
     spare = len(raw) * 8 - n
-    if raw[-1] & (0xFF << (n % 8)):
+    if spare and raw[-1] & (0xFF << (8 - spare)):
         raise ValueError(ERROR)
     return raw
 
@@ -82,9 +82,12 @@ def bit_weight(data, n):
     raw = bytes(data)
     if len(raw) * 8 < n:
         raise ValueError(ERROR)
+    full, rem = divmod(n, 8)
     total = 0
-    for byte in raw:
+    for byte in raw[:full]:
         total += bin(byte).count("1")
+    if rem:
+        total += bin(raw[full] & (0xFF >> (8 - rem))).count("1")
     return total
 
 
@@ -114,7 +117,7 @@ def decode_ciphertext(ciphertext, name=DEFAULT_SET):
     """Split a ciphertext into u, v and the salt."""
     table = parameters(name)
     data = bytes(ciphertext)
-    if len(data) < table["ct_len"]:
+    if len(data) != table["ct_len"]:
         raise ValueError(ERROR)
     packed = table["n_bytes"]
     return {
@@ -144,7 +147,7 @@ def _check_coins(coins, table):
     r2 = bytes(coins["r2"])
     e = bytes(coins["e"])
     salt = bytes(coins["salt"])
-    if len(salt) < SALT_LEN:
+    if len(salt) != SALT_LEN:
         return "bad_salt"
     if len(r2) != table["n_bytes"] or len(e) != table["n_bytes"]:
         return "bad_weight"
@@ -153,7 +156,9 @@ def _check_coins(coins, table):
         canonical_tail(e, table["n"])
     except ValueError:
         return "noncanonical"
-    if bit_weight(r2, table["n"]) > table["w_r"]:
+    if bit_weight(r2, table["n"]) != table["w_r"]:
+        return "bad_weight"
+    if bit_weight(e, table["n"]) != table["w_e"]:
         return "bad_weight"
     return ""
 
@@ -199,7 +204,7 @@ def open_encapsulation_session(public_key, message, coins, policy=None):
         return result
     result["stage"] = "weight"
     body = bytes(message)
-    if not body:
+    if len(body) != table["msg_len"]:
         result["reason"] = "bad_message"
         result["stages"] = stages[:3]
         return result
@@ -212,7 +217,7 @@ def open_encapsulation_session(public_key, message, coins, policy=None):
     limit = 0
     if isinstance(policy, dict):
         limit = int(policy.get("min_strength", 0))
-    if limit < table["strength"]:
+    if limit > table["strength"]:
         result["reason"] = "insufficient_strength"
         result["stages"] = stages[:4]
         return result
@@ -220,12 +225,12 @@ def open_encapsulation_session(public_key, message, coins, policy=None):
     packed = table["n_bytes"]
     r2 = bytes(coins["r2"])
     e = bytes(coins["e"])
-    salt = bytes(coins["salt"])[:SALT_LEN]
+    salt = bytes(coins["salt"])
     seed = decoded["seed"]
     u = _xof(b"hqc-u", decoded["h"] + r2 + salt, packed)
     stream = _xof(b"hqc-v", seed + e + salt, packed)
     v = bytes(a ^ b for a, b in zip(stream, body.ljust(packed, b"\x00")))
-    secret = _h(b"hqc-ss|" + body + u + v)
+    secret = _h(b"hqc-ss|" + body + u + v + salt)
     result["state"] = "encapsulated"
     result["stage"] = "settle"
     result["stages"] = stages
